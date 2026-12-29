@@ -22,6 +22,19 @@ ADVICE = re.compile(
 )
 
 
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+NUMBER = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+HYPHENS = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2212"})
+
+# Phrases that tie a date to one particular fact
+DATED_CLAIMS = {
+    "highest_price_date": r"highest(?! daily| return)|peak price",
+    "lowest_price_date": r"lowest(?! daily| return)",
+    "best_day": r"best (?:daily|day)",
+    "worst_day": r"worst (?:daily|day)",
+}
+
+
 # ---------- 1. Numbers (your code, not the AI) ----------
 
 def get_facts():
@@ -65,7 +78,11 @@ def get_facts():
 
         "highest_price": round(max(c["high"] for c in candles), 2),
 
+        "highest_price_date": day(max(candles, key=lambda c: c["high"])),
+
         "lowest_price": round(min(c["low"] for c in candles), 2),
+
+        "lowest_price_date": day(min(candles, key=lambda c: c["low"])),
 
         "best_day": (
             f"{day(candles[best + 1])} "
@@ -132,6 +149,56 @@ def ask_groq(prompt):
     return r.json()["choices"][0]["message"]["content"].strip()
 
 
+# ---------- Grounding check ----------
+
+def _numbers(text):
+    return {float(n.replace(",", "")) for n in NUMBER.findall(text)}
+
+
+def grounding_errors(analysis, facts, table):
+    """List the dates and numbers in the AI's answer that the input does not support.
+
+    This catches invented values and wrongly dated highs, lows, best and worst days.
+    It does not prove that every sentence is true.
+    """
+    source = json.dumps(facts) + "\n" + table
+    known_dates = set(DATE.findall(source))
+    known_numbers = _numbers(DATE.sub(" ", source)) | {float(WINDOW), 7.0}
+
+    texts = [str(t.get("what_i_looked_at", "")) for t in analysis["analysis_types"]]
+    texts += analysis["observations"] + [analysis["summary"], analysis["limitations"]]
+
+    errors = []
+
+    for text in texts:
+
+        text = text.translate(HYPHENS)
+
+        for number in sorted(_numbers(DATE.sub(" ", text)) - known_numbers):
+            errors.append(f"number not in the input: {number:g}")
+
+        for date in DATE.finditer(text):
+
+            if date.group() not in known_dates:
+                errors.append(f"date not in the input: {date.group()}")
+                continue
+
+            # The closest claim phrase before the date says what the date is for
+            before = text[:date.start()].lower()
+            claims = [
+                (match.start(), key)
+                for key, pattern in DATED_CLAIMS.items()
+                for match in re.finditer(pattern, before)
+            ]
+
+            if claims:
+                key = max(claims)[1]
+                if not str(facts.get(key, "")).startswith(date.group()):
+                    errors.append(f"wrong date for {key}: {date.group()}")
+
+    return errors
+
+
 # ---------- 3. AI Analysis ----------
 
 def get_analysis(facts, table):
@@ -176,10 +243,12 @@ def get_analysis(facts, table):
         "5. Do not repeat the same observation using different wording.\n"
         "6. Never tell anyone to buy, sell or invest.\n"
         "7. Return valid JSON only, without Markdown formatting.\n"
+        "8. Copy numbers exactly as supplied. Do not round them or calculate new ones.\n"
+        "9. Write dates as YYYY-MM-DD, using only supplied dates.\n"
 
     )
 
-    for attempt in range(2):
+    for attempt in range(3):
 
         text = ask_groq(prompt)
 
@@ -286,6 +355,17 @@ def get_analysis(facts, table):
 
             print("The AI used advice words, trying again")
             ok = False
+
+        # Reject claims the input does not support
+
+        if ok:
+
+            problems = grounding_errors(a, facts, table)
+
+            if problems:
+
+                print("Unsupported claims:", "; ".join(problems))
+                ok = False
 
         if ok:
 
